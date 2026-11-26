@@ -43,7 +43,7 @@ This repo is a saga **orchestration** on purpose: one coordinator, participants 
 - Inventory and Payment listen only to their own `*-commands` topic. Commands are imperatives with one consumer; replies are past-tense facts on `*-events`.
 - No service calls another service's API in the order flow.
 - Label every change that adds or alters a command, reply, listener or the orchestrator with `Coordination: orchestration` or `Coordination: choreography (reason)` in the commit message. If the flow changes, update `docs/order-flow.html` and keep its "Orchestration" labels accurate.
-- This project is the twin of the choreography project at `/Users/bishnu/projects/order-mgmt-system`. The shared libraries use the version `1.0.0-orchestrator-SNAPSHOT` so installing them never overwrites the other project's artifacts in `~/.m2`.
+- This project is the twin of the choreography project at `/Users/bishnu/projects/order-mgmt-system-choreography`. The shared libraries use the version `1.0.0-orchestrator-SNAPSHOT` so installing them never overwrites the other project's artifacts in `~/.m2`.
 
 ## Gotchas
 
