@@ -1,0 +1,907 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orchestrated Order Flow</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<style>
+/* Layout: Part 1 explains this system (orchestration over Kafka), Part 2 compares other styles, then a decision guide. */
+:root {
+  --bg: #f4f6f9; --surface: #ffffff; --fg: #141a23; --muted: #5a6575; --line: #d8dee8;
+  --order: #2764e0; --inv: #0f8a69; --pay: #b86e00; --notif: #7d49d1; --bad: #c4402b;
+  --font-body: "Inter", system-ui, sans-serif;
+  --font-head: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1218; --surface: #161b23; --fg: #e8ecf2; --muted: #9aa5b5; --line: #2a313c;
+    --order: #6e9cff; --inv: #3fc9a3; --pay: #eaaa3f; --notif: #b595f3; --bad: #f0806d; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1218; --surface: #161b23; --fg: #e8ecf2; --muted: #9aa5b5; --line: #2a313c;
+  --order: #6e9cff; --inv: #3fc9a3; --pay: #eaaa3f; --notif: #b595f3; --bad: #f0806d; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.6;
+  padding-block: 40px 64px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+main { max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 48px; }
+h1, h2, h3 { font-family: var(--font-head); line-height: 1.2; margin: 0; text-wrap: balance; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 700; letter-spacing: -0.02em; }
+h2 { font-size: 24px; font-weight: 600; letter-spacing: -0.01em; }
+h3 { font-size: 16px; font-weight: 600; }
+p { margin: 0; max-width: 68ch; }
+.lede { font-size: 17px; color: var(--muted); }
+.eyebrow { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+code, .mono { font-family: var(--font-mono); font-size: 0.88em; }
+section { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+.ideas { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.idea { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.idea p { font-size: 14px; color: var(--muted); }
+
+.diagram { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px; overflow-x: auto; }
+.diagram svg { display: block; width: 100%; min-width: 760px; height: auto; }
+.caption { font-size: 13px; color: var(--muted); }
+
+/* SVG styling: every colour comes from tokens so both themes work. */
+svg text { font-family: var(--font-body); fill: var(--fg); }
+svg .ttl { font: 600 16px var(--font-head); }
+svg .sub { font-size: 12px; fill: var(--muted); }
+svg .tiny { font-size: 11px; fill: var(--muted); }
+svg .mono { font-family: var(--font-mono); }
+svg .ev { font: 600 12px var(--font-mono); }
+svg .note { font-size: 11px; fill: var(--muted); paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
+svg .lbl { paint-order: stroke; stroke: var(--surface); stroke-width: 5px; stroke-linejoin: round; }
+.o { --c: var(--order); } .i { --c: var(--inv); } .p { --c: var(--pay); } .n { --c: var(--notif); } .m { --c: var(--muted); } .b { --c: var(--bad); }
+svg .card { fill: color-mix(in srgb, var(--c) 9%, var(--surface)); stroke: var(--c); stroke-width: 1.5; }
+svg .chip { fill: color-mix(in srgb, var(--c) 16%, var(--surface)); stroke: color-mix(in srgb, var(--c) 55%, var(--surface)); stroke-width: 1; }
+svg .plain { fill: var(--surface); stroke: var(--line); stroke-width: 1.5; }
+svg .band { fill: color-mix(in srgb, var(--muted) 7%, var(--surface)); stroke: var(--line); stroke-width: 1.5; }
+svg .cx { stroke: var(--c); }
+svg .arr { stroke: var(--c); stroke-width: 2; fill: none; }
+svg .dash { stroke: var(--c); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+svg .life { stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 4 5; }
+svg .dot { fill: var(--c); }
+svg .num { fill: var(--c); font: 600 12px var(--font-head); text-anchor: middle; }
+svg .numtxt { fill: var(--surface); font: 700 12px var(--font-head); text-anchor: middle; }
+svg .c-txt { fill: var(--c); }
+
+/* Failure cards */
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.fcard { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.fcard header { display: flex; flex-direction: column; gap: 2px; }
+.fcard header span { font-size: 13px; color: var(--muted); }
+.steps { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.steps li { display: grid; grid-template-columns: 12px 1fr; gap: 10px; align-items: start; font-size: 14px; }
+.steps li::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--c); margin-top: 6px; }
+.steps li.o { --c: var(--order); } .steps li.i { --c: var(--inv); } .steps li.p { --c: var(--pay); } .steps li.n { --c: var(--notif); } .steps li.b { --c: var(--bad); }
+.steps b { font-weight: 600; }
+.steps code { background: color-mix(in srgb, var(--c) 14%, var(--surface)); padding: 1px 6px; border-radius: 4px; }
+.callout { background: color-mix(in srgb, var(--order) 8%, var(--surface)); border: 1px solid color-mix(in srgb, var(--order) 35%, var(--surface)); border-radius: 10px; padding: 14px 16px; font-size: 14px; max-width: none; }
+
+/* Module list + commands */
+.mods { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.mod { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mod .mono { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.mod span:last-child { font-size: 13px; color: var(--muted); }
+pre { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font-family: var(--font-mono); font-size: 13px; line-height: 1.7; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.tablewrap { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+.cmp { border-collapse: collapse; width: 100%; min-width: 640px; font-size: 14px; }
+.cmp th, .cmp td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.cmp tr:last-child td { border-bottom: 0; }
+.cmp th { font-family: var(--font-head); font-size: 13px; color: var(--muted); font-weight: 600; background: color-mix(in srgb, var(--muted) 7%, var(--surface)); }
+.cmp td:first-child { font-weight: 600; width: 18%; }
+svg .note.bad { fill: var(--bad); }
+.pill { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px;
+  color: var(--c); background: color-mix(in srgb, var(--c) 14%, var(--surface)); border: 1px solid color-mix(in srgb, var(--c) 45%, var(--surface)); }
+.pill.good { --c: var(--inv); } .pill.warn { --c: var(--pay); } .pill.info { --c: var(--order); }
+.eyebrow .pill { margin-left: 8px; text-transform: none; letter-spacing: 0; vertical-align: 1px; }
+.pill.lg { font-size: 13px; padding: 4px 12px; align-self: flex-start; }
+.toc { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 14px; }
+.toc a { color: var(--order); text-decoration: none; display: inline-flex; gap: 6px; align-items: center; }
+.toc a:hover { text-decoration: underline; }
+.cmp td a { color: var(--order); text-decoration: none; font-weight: 600; } .cmp td a:hover { text-decoration: underline; }
+.cmp.wide { min-width: 860px; } .cmp.wide td:first-child { width: 16%; }
+.mapcell { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+ul.plain { margin: 0; padding-left: 20px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; max-width: 70ch; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+</style>
+</head>
+<body>
+
+<main>
+  <header style="display:flex;flex-direction:column;gap:12px">
+    <span class="eyebrow">Order management system</span>
+    <span class="pill good lg">Coordination style: orchestration</span>
+    <h1>How an order moves through the system</h1>
+    <p class="lede">Four small services place, stock, pay for and announce an order. One of them, the Order Service, runs a saga orchestrator that tells the others what to do and decides every next step. The services never call each other. That style is called orchestration.</p>
+    <div class="legend" aria-label="Colour key">
+      <span><i style="background:var(--order)"></i>Order Service (orchestrator)</span>
+      <span><i style="background:var(--inv)"></i>Inventory Service</span>
+      <span><i style="background:var(--pay)"></i>Payment Service</span>
+      <span><i style="background:var(--notif)"></i>Notification Service</span>
+      <span><i style="background:var(--bad)"></i>Failure path</span>
+    </div>
+  </header>
+
+  <nav aria-label="Contents" class="toc">
+    <a href="#part-1"><b>Part 1</b> How this system works <span class="pill good">You are here</span></a>
+    <a href="#part-2"><b>Part 2</b> How other styles would look</a>
+    <a href="#guide"><b>Guide</b> Choosing between them</a>
+    <a href="#modules"><b>Repo</b> Modules and how to run it</a>
+  </nav>
+
+  <section>
+    <div class="ideas">
+      <div class="idea"><h3>One boss</h3><p>The orchestrator owns the flow. It sends a command, waits for the reply, and decides what happens next, including the undo.</p></div>
+      <div class="idea"><h3>One database each</h3><p>Order, inventory, payment and notification data live in four separate PostgreSQL databases. The orchestrator also keeps the saga state in the Order database.</p></div>
+      <div class="idea"><h3>Failures are replies too</h3><p>"Out of stock" and "card declined" are normal business outcomes, so they come back as replies. A crashed gateway is a technical failure and goes through retries.</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>New to these terms?</h2>
+    <p>There are two common ways to coordinate a multi-step process across services.</p>
+    <div class="ideas">
+      <div class="idea"><h3>Orchestration <span class="pill good">this system</span></h3><p>One service owns the flow. It sends commands to the others, waits for their replies, and decides what happens next, including the undo.</p></div>
+      <div class="idea"><h3>Choreography <span class="pill warn">not used here</span></h3><p>No service is in charge. Each one reacts to events published by the others and decides its own next step. The flow exists only as the sum of those reactions.</p></div>
+    </div>
+    <p class="callout"><b>How to tell them apart in this repo.</b> Commands are imperatives: <code>ReserveStock</code>, <code>ChargePayment</code>. Replies and events are past-tense facts: <code>InventoryReserved</code>, <code>PaymentFailed</code>. Every arrow in Part 1 is a command or a reply to the orchestrator, so Part 1 is orchestration. Part 2 shows choreography and REST for contrast only.</p>
+  </section>
+
+  <section id="part-1">
+    <span class="eyebrow">Part 1 · How this system works <span class="pill good">Orchestration</span></span>
+    <h2>The order flow, step by step</h2>
+    <p>The Order Service runs a saga orchestrator. It owns the flow: it sends a command, waits for the reply, records the new saga state and sends the next command. Inventory and Payment only obey commands from their own topic and answer with a reply event.</p>
+  </section>
+
+  <section>
+    <span class="eyebrow">Diagram 1 · The big picture <span class="pill good">Orchestration</span></span>
+    <h2>Who talks to whom</h2>
+    <p>A client only ever talks to the Order Service over HTTP. Everything after that is commands going out from the orchestrator and replies coming back, on five Kafka topics.</p>
+    <div class="diagram">
+<svg viewBox="0 0 960 585" role="img" aria-label="Architecture: the Order Service orchestrator sends commands to Inventory and Payment over Kafka and reads their replies; Notification reads the order announcements.">
+<defs><marker id="a-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker><marker id="a-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker><marker id="a-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--pay)"/></marker><marker id="a-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker></defs>
+<g class="m"><rect class="plain" x="40" y="12" width="200" height="34" rx="17"/></g>
+<text x="140" y="34" text-anchor="middle" class="sub">Client · curl / scripts/demo.sh</text>
+<path class="arr m" d="M140 46 V82" marker-end="url(#a-m)"/>
+<text x="152" y="70" class="ev" style="fill:var(--muted)">POST /orders</text>
+<g class="o"><rect class="card" x="40" y="84" width="200" height="150" rx="12"/><text x="56" y="110" class="ttl">Order Service</text><text x="56" y="128" class="sub mono">:8081</text><text x="56" y="148" class="sub">Orchestrator + orders</text><rect class="chip" x="54" y="160" width="172" height="22" rx="6"/><text x="64" y="175" class="tiny mono">orders DB + saga + outbox</text><text x="56" y="203" class="tiny c-txt" style="font-weight:600">sends → commands, announces</text><text x="56" y="221" class="tiny">listens ← replies</text></g><g class="i"><rect class="card" x="280" y="84" width="200" height="150" rx="12"/><text x="296" y="110" class="ttl">Inventory Service</text><text x="296" y="128" class="sub mono">:8082</text><text x="296" y="148" class="sub">Participant: stock</text><rect class="chip" x="294" y="160" width="172" height="22" rx="6"/><text x="304" y="175" class="tiny mono">inventory DB + outbox</text><text x="296" y="203" class="tiny c-txt" style="font-weight:600">replies → inventory-events</text><text x="296" y="221" class="tiny">obeys ← inventory-commands</text></g><g class="p"><rect class="card" x="520" y="84" width="200" height="150" rx="12"/><text x="536" y="110" class="ttl">Payment Service</text><text x="536" y="128" class="sub mono">:8083</text><text x="536" y="148" class="sub">Participant: payments</text><rect class="chip" x="534" y="160" width="172" height="22" rx="6"/><text x="544" y="175" class="tiny mono">payments DB + outbox</text><text x="536" y="203" class="tiny c-txt" style="font-weight:600">replies → payment-events</text><text x="536" y="221" class="tiny">obeys ← payment-commands</text></g><g class="n"><rect class="card" x="760" y="84" width="200" height="150" rx="12"/><text x="776" y="110" class="ttl">Notification Service</text><text x="776" y="128" class="sub mono">:8084</text><text x="776" y="148" class="sub">Messages to the customer</text><rect class="chip" x="774" y="160" width="172" height="22" rx="6"/><text x="784" y="175" class="tiny mono">notifications DB</text><text x="776" y="203" class="tiny" style="font-weight:600">publishes → nothing</text><text x="776" y="221" class="tiny">listens ← order-events</text></g>
+<path class="arr o" d="M100 234 V288" marker-end="url(#a-o)"/><path class="arr m" d="M180 288 V236" marker-end="url(#a-m)"/>
+<path class="arr i" d="M340 234 V288" marker-end="url(#a-i)"/><path class="arr m" d="M420 288 V236" marker-end="url(#a-m)"/>
+<path class="arr p" d="M580 234 V288" marker-end="url(#a-p)"/><path class="arr m" d="M660 288 V236" marker-end="url(#a-m)"/>
+<path class="arr m" d="M900 288 V236" marker-end="url(#a-m)"/>
+<rect class="band" x="40" y="290" width="920" height="196" rx="12"/>
+<text x="56" y="311" class="ttl" style="font-size:14px">Apache Kafka</text>
+<text x="944" y="311" text-anchor="end" class="tiny">3 partitions per topic, keyed by orderId · failed messages are parked on &lt;topic&gt;.DLT</text>
+<g class="o"><rect class="chip" x="56" y="320" width="888" height="26" rx="6"/></g><text x="68" y="338" class="ev" style="fill:var(--order)">inventory-commands</text><text x="936" y="338" text-anchor="end" class="tiny">command: ReserveStock · CommitStock · ReleaseStock</text><g class="o"><rect class="chip" x="56" y="352" width="888" height="26" rx="6"/></g><text x="68" y="370" class="ev" style="fill:var(--order)">payment-commands</text><text x="936" y="370" text-anchor="end" class="tiny">command: ChargePayment · RefundPayment</text><g class="i"><rect class="chip" x="56" y="384" width="888" height="26" rx="6"/></g><text x="68" y="402" class="ev" style="fill:var(--inv)">inventory-events</text><text x="936" y="402" text-anchor="end" class="tiny">reply: InventoryReserved · ReservationFailed · ReservationExpired · InventoryReleased</text><g class="p"><rect class="chip" x="56" y="416" width="888" height="26" rx="6"/></g><text x="68" y="434" class="ev" style="fill:var(--pay)">payment-events</text><text x="936" y="434" text-anchor="end" class="tiny">reply: PaymentSucceeded · PaymentFailed · PaymentRefunded</text><g class="o"><rect class="chip" x="56" y="448" width="888" height="26" rx="6"/></g><text x="68" y="466" class="ev" style="fill:var(--order)">order-events</text><text x="936" y="466" text-anchor="end" class="tiny">announcement: OrderConfirmed · OrderCancelled</text>
+<rect class="plain" x="40" y="506" width="330" height="32" rx="8"/><text x="56" y="527" class="sub">PostgreSQL :5432 · one database and login per service</text>
+<rect class="plain" x="390" y="506" width="250" height="32" rx="8"/><text x="406" y="527" class="sub">Kafka UI :8090 · browse topics, DLT</text>
+<rect class="plain" x="660" y="506" width="300" height="32" rx="8"/><text x="676" y="527" class="sub">Jaeger :16686 · one trace follows an order</text>
+<text x="40" y="565" class="tiny">Coloured arrow ▼ = service sends a message (written to its outbox table first).   Grey arrow ▲ = service consumes the topics listed in its box.</text>
+</svg>
+</div>
+  </section>
+
+  <section>
+    <span class="eyebrow">Diagram 2 · The happy path <span class="pill good">Orchestration</span></span>
+    <h2>One order, from request to confirmation</h2>
+    <p>This is the order of messages when everything works (payment token <code>tok_success</code>). Every arrow starts or ends at the Order column: the participants never talk to each other.</p>
+    <div class="diagram">
+<svg viewBox="0 0 960 570" role="img" aria-label="Orchestration over Kafka, happy path: the orchestrator sends ReserveStock, ChargePayment and CommitStock commands, reads the replies, and announces OrderConfirmed.">
+<defs>
+<marker id="oh-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+<marker id="oh-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+<marker id="oh-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+<marker id="oh-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--pay)"/></marker>
+</defs>
+<path class="life" d="M100 46 V560"/>
+<path class="life" d="M290 46 V560"/>
+<path class="life" d="M490 46 V560"/>
+<path class="life" d="M690 46 V560"/>
+<path class="life" d="M860 46 V560"/>
+<g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g><text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+<g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g><text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+<g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g><text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+<g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g><text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+<g class="n"><rect class="card" x="795" y="10" width="130" height="36" rx="8"/></g><text x="860" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Notification</text>
+<path class="arr m" d="M106 90 H284" marker-end="url(#oh-m)"/>
+<text x="195" y="82" text-anchor="middle" class="ev lbl" style="fill:var(--muted)">POST /orders</text>
+<text x="195" y="105" text-anchor="middle" class="tiny lbl">HTTP request</text>
+<path class="arr o" d="M296 170 H484" marker-end="url(#oh-o)"/>
+<text x="390" y="162" text-anchor="middle" class="ev lbl" style="fill:var(--order)">ReserveStock</text>
+<text x="390" y="185" text-anchor="middle" class="tiny lbl">inventory-commands</text>
+<path class="arr i" d="M484 230 H296" marker-end="url(#oh-i)"/>
+<text x="390" y="222" text-anchor="middle" class="ev lbl" style="fill:var(--inv)">InventoryReserved</text>
+<text x="390" y="245" text-anchor="middle" class="tiny lbl">inventory-events</text>
+<path class="arr o" d="M296 310 H684" marker-end="url(#oh-o)"/>
+<text x="490" y="302" text-anchor="middle" class="ev lbl" style="fill:var(--order)">ChargePayment</text>
+<text x="490" y="325" text-anchor="middle" class="tiny lbl">payment-commands</text>
+<path class="arr p" d="M684 370 H296" marker-end="url(#oh-p)"/>
+<text x="490" y="362" text-anchor="middle" class="ev lbl" style="fill:var(--pay)">PaymentSucceeded</text>
+<text x="490" y="385" text-anchor="middle" class="tiny lbl">payment-events</text>
+<path class="arr o" d="M296 440 H484" marker-end="url(#oh-o)"/>
+<text x="390" y="432" text-anchor="middle" class="ev lbl" style="fill:var(--order)">CommitStock</text>
+<text x="390" y="455" text-anchor="middle" class="tiny lbl">inventory-commands</text>
+<path class="arr o" d="M296 510 H854" marker-end="url(#oh-o)"/>
+<text x="575" y="502" text-anchor="middle" class="ev lbl" style="fill:var(--order)">OrderConfirmed</text>
+<text x="575" y="525" text-anchor="middle" class="tiny lbl">order-events</text>
+<text x="300" y="112" class="note">saves order PENDING,</text>
+<text x="300" y="126" class="note">saga: AWAITING_STOCK</text>
+<text x="300" y="266" class="note">saga: AWAITING_PAYMENT</text>
+<text x="300" y="392" class="note">marks order CONFIRMED,</text>
+<text x="300" y="406" class="note">saga: COMPLETED</text>
+<text x="500" y="462" class="note">turns the reservation</text>
+<text x="500" y="476" class="note">into a sale (no reply)</text>
+<text x="640" y="545" class="note">logs the confirmation</text>
+</svg>
+</div>
+    <p class="caption">After <code>OrderConfirmed</code> the Notification Service logs a "your order is confirmed" message. Every arrow passes through Kafka: the sender writes the message to its outbox table, and the receiver reads it from the topic.</p>
+  </section>
+
+  <section>
+    <span class="eyebrow">Diagram 3 · When things go wrong <span class="pill good">Orchestration</span></span>
+    <h2>Compensation: the orchestrator undoes what already happened</h2>
+    <p>You cannot roll back across four databases, so the orchestrator undoes work with more commands. It chooses the compensation from the saga state: out of stock needs none, a declined card releases the stock, a customer cancel while payment is pending releases the stock and asks for a refund.</p>
+    <div class="cards">
+      <article class="fcard">
+        <header><h3>Out of stock</h3><span>Order more items than exist</span></header>
+        <ol class="steps">
+          <li class="o"><span><b>Order</b> sends <code>ReserveStock</code></span></li>
+          <li class="i"><span><b>Inventory</b> cannot reserve, replies <code>InventoryReservationFailed</code></span></li>
+          <li class="o"><span><b>Order</b> cancels the order and announces <code>OrderCancelled</code>. The saga goes straight to <code>CANCELLED</code>: nothing to undo.</span></li>
+          <li class="n"><span><b>Notification</b> tells the customer. No payment was ever requested.</span></li>
+        </ol>
+      </article>
+      <article class="fcard">
+        <header><h3>Card declined</h3><span>Payment token <code>tok_declined</code> or <code>tok_insufficient_funds</code></span></header>
+        <ol class="steps">
+          <li class="p"><span><b>Payment</b> is declined and replies <code>PaymentFailed</code></span></li>
+          <li class="o"><span><b>Order</b> cancels, announces <code>OrderCancelled</code>, sends <code>ReleaseStock</code>. Saga: <code>COMPENSATING</code>.</span></li>
+          <li class="i"><span><b>Inventory</b> releases the stock and replies <code>InventoryReleased</code></span></li>
+          <li class="o"><span><b>Order</b> sets the saga to <code>CANCELLED</code>.</span></li>
+        </ol>
+      </article>
+      <article class="fcard">
+        <header><h3>Reservation expires</h3><span>Stock is held but no payment ever arrives</span></header>
+        <ol class="steps">
+          <li class="i"><span><b>Inventory</b>'s expiry job finds a reservation older than the TTL (default 2 minutes), releases it and replies <code>InventoryReservationExpired</code></span></li>
+          <li class="o"><span><b>Order</b> cancels and sends <code>RefundPayment</code>, which also blocks a charge that might still arrive.</span></li>
+        </ol>
+      </article>
+      <article class="fcard">
+        <header><h3>Customer cancels</h3><span>While stock or payment is still pending</span></header>
+        <ol class="steps">
+          <li class="o"><span><b>Order</b> cancels and announces <code>OrderCancelled</code></span></li>
+          <li class="o"><span><b>Order</b> sends <code>ReleaseStock</code> and, if a charge may be in flight, <code>RefundPayment</code>. Commands for one order stay in order, so both run after the commands they undo.</span></li>
+          <li class="i"><span><b>Inventory</b> replies <code>InventoryReleased</code> (even when there was nothing to release), so the saga can finish.</span></li>
+        </ol>
+      </article>
+      <article class="fcard">
+        <header><h3>Gateway outage</h3><span>Payment token <code>tok_gateway_error</code></span></header>
+        <ol class="steps">
+          <li class="p"><span><b>Payment</b> cannot reach the gateway. This is a technical failure, so it throws instead of replying.</span></li>
+          <li class="b"><span>The consumer retries with backoff.</span></li>
+          <li class="b"><span>If it still fails, the <code>ChargePayment</code> command is parked on <code>payment-commands.DLT</code> to inspect in Kafka UI.</span></li>
+        </ol>
+      </article>
+    </div>
+    <p class="callout"><b>Why the orchestrator checks the saga state first.</b> Kafka can deliver a message twice, late, or across topics in a different order than it was sent. A late "payment succeeded" for an order the customer already cancelled must not confirm it. The orchestrator ignores any reply that does not match the state it is waiting in.</p>
+  </section>
+
+  <section>
+    <span class="eyebrow">Diagram 3b · The same decline as a sequence <span class="pill good">Orchestration</span></span>
+    <div class="diagram">
+<svg viewBox="0 0 960 610" role="img" aria-label="Orchestration over Kafka, card declined: the orchestrator cancels the order, announces it, sends ReleaseStock and waits for InventoryReleased.">
+<defs>
+<marker id="od-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--bad)"/></marker>
+<marker id="od-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+<marker id="od-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+<marker id="od-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+</defs>
+<path class="life" d="M100 46 V600"/>
+<path class="life" d="M290 46 V600"/>
+<path class="life" d="M490 46 V600"/>
+<path class="life" d="M690 46 V600"/>
+<path class="life" d="M860 46 V600"/>
+<g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g><text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+<g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g><text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+<g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g><text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+<g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g><text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+<g class="n"><rect class="card" x="795" y="10" width="130" height="36" rx="8"/></g><text x="860" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Notification</text>
+<path class="arr m" d="M106 90 H284" marker-end="url(#od-m)"/>
+<text x="195" y="82" text-anchor="middle" class="ev lbl" style="fill:var(--muted)">POST /orders</text>
+<text x="195" y="105" text-anchor="middle" class="tiny lbl">HTTP request</text>
+<path class="arr o" d="M296 160 H484" marker-end="url(#od-o)"/>
+<text x="390" y="152" text-anchor="middle" class="ev lbl" style="fill:var(--order)">ReserveStock</text>
+<text x="390" y="175" text-anchor="middle" class="tiny lbl">inventory-commands</text>
+<path class="arr i" d="M484 220 H296" marker-end="url(#od-i)"/>
+<text x="390" y="212" text-anchor="middle" class="ev lbl" style="fill:var(--inv)">InventoryReserved</text>
+<text x="390" y="235" text-anchor="middle" class="tiny lbl">inventory-events</text>
+<path class="arr o" d="M296 290 H684" marker-end="url(#od-o)"/>
+<text x="490" y="282" text-anchor="middle" class="ev lbl" style="fill:var(--order)">ChargePayment</text>
+<text x="490" y="305" text-anchor="middle" class="tiny lbl">payment-commands</text>
+<path class="arr b" d="M684 350 H296" marker-end="url(#od-b)"/>
+<text x="490" y="342" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">PaymentFailed</text>
+<text x="490" y="365" text-anchor="middle" class="tiny lbl">payment-events</text>
+<path class="arr b" d="M296 420 H854" marker-end="url(#od-b)"/>
+<text x="575" y="412" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">OrderCancelled</text>
+<text x="575" y="435" text-anchor="middle" class="tiny lbl">order-events</text>
+<path class="arr b" d="M296 480 H484" marker-end="url(#od-b)"/>
+<text x="390" y="472" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">ReleaseStock</text>
+<text x="390" y="495" text-anchor="middle" class="tiny lbl">inventory-commands</text>
+<path class="arr i" d="M484 540 H296" marker-end="url(#od-i)"/>
+<text x="390" y="532" text-anchor="middle" class="ev lbl" style="fill:var(--inv)">InventoryReleased</text>
+<text x="390" y="555" text-anchor="middle" class="tiny lbl">inventory-events</text>
+<text x="300" y="112" class="note">saves order PENDING,</text>
+<text x="300" y="126" class="note">saga: AWAITING_STOCK</text>
+<text x="300" y="256" class="note">saga: AWAITING_PAYMENT</text>
+<text x="300" y="384" class="note">marks order CANCELLED,</text>
+<text x="300" y="398" class="note">saga: COMPENSATING</text>
+<text x="640" y="452" class="note">tells the customer</text>
+<text x="500" y="512" class="note">releases the stock</text>
+<text x="500" y="526" class="note">(always replies)</text>
+<text x="300" y="578" class="note">saga: CANCELLED</text>
+<text x="705" y="322" class="note">card declined</text>
+</svg>
+</div>
+    <p class="caption">Compare with the happy path: the order of replies is the same until <code>PaymentFailed</code>. From there the orchestrator, not the participants, decides what to undo.</p>
+  </section>
+
+  <section>
+    <span class="eyebrow">Diagram 3c · The saga state machine <span class="pill good">Orchestration</span></span>
+    <h2>Where each order is in the flow</h2>
+    <p>The orchestrator keeps one row per order in the <code>order_saga</code> table. That row is the answer to "what is this order waiting for?", which a choreography can only reconstruct from several services' logs. It is separate from the order status the customer sees.</p>
+    <div class="diagram">
+<svg viewBox="0 0 960 340" role="img" aria-label="Saga state machine: AWAITING_STOCK, AWAITING_PAYMENT, COMPLETED, COMPENSATING, CANCELLED and the replies that move between them.">
+<defs><marker id="st-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker><marker id="st-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--bad)"/></marker><marker id="st-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker></defs>
+<g class="o"><rect class="card" x="40" y="40" width="210" height="56" rx="10"/></g><text x="54" y="64" class="ttl" style="font-size:14px">AWAITING_STOCK</text><text x="54" y="82" class="sub">ReserveStock sent</text><g class="o"><rect class="card" x="375" y="40" width="210" height="56" rx="10"/></g><text x="389" y="64" class="ttl" style="font-size:14px">AWAITING_PAYMENT</text><text x="389" y="82" class="sub">ChargePayment sent</text><g class="i"><rect class="card" x="710" y="40" width="210" height="56" rx="10"/></g><text x="724" y="64" class="ttl" style="font-size:14px">COMPLETED</text><text x="724" y="82" class="sub">order confirmed (final)</text><g class="b"><rect class="card" x="40" y="230" width="210" height="56" rx="10"/></g><text x="54" y="254" class="ttl" style="font-size:14px">CANCELLED</text><text x="54" y="272" class="sub">nothing left to undo (final)</text><g class="p"><rect class="card" x="375" y="230" width="210" height="56" rx="10"/></g><text x="389" y="254" class="ttl" style="font-size:14px">COMPENSATING</text><text x="389" y="272" class="sub">waiting for InventoryReleased</text>
+<path class="arr m" d="M252 68 H373" marker-end="url(#st-m)"/><text x="312" y="58" text-anchor="middle" class="ev lbl" style="font-size:11px">InventoryReserved</text>
+<path class="arr i" d="M587 68 H708" marker-end="url(#st-i)"/><text x="648" y="58" text-anchor="middle" class="ev lbl" style="font-size:11px;fill:var(--inv)">PaymentSucceeded</text>
+<path class="arr b" d="M100 98 V228" marker-end="url(#st-b)"/><text x="110" y="150" class="ev lbl" style="font-size:11px;fill:var(--bad)">InventoryReservationFailed</text>
+<path class="arr b" d="M480 98 V228" marker-end="url(#st-b)"/><text x="490" y="150" class="ev lbl" style="font-size:11px;fill:var(--bad)">PaymentFailed</text><text x="490" y="166" class="tiny lbl">or customer cancel</text>
+<path class="dash b" d="M252 94 L375 232" marker-end="url(#st-b)"/><text x="330" y="205" class="tiny lbl">customer cancel</text>
+<path class="arr m" d="M373 258 H252" marker-end="url(#st-m)"/><text x="312" y="250" text-anchor="middle" class="ev lbl" style="font-size:11px">InventoryReleased</text>
+<text x="40" y="318" class="tiny">In AWAITING_PAYMENT an InventoryReservationExpired reply cancels the order and goes straight to CANCELLED: Inventory already released the stock.</text>
+</svg>
+</div>
+  </section>
+
+  <section>
+    <span class="eyebrow">Diagram 4 · Inside one service <span class="pill info">Same in both styles</span></span>
+    <h2>How messages leave and enter safely</h2>
+    <p>The shared <code>messaging-support</code> library gives every service the same plumbing, so commands and events never get lost or processed twice.</p>
+    <div class="diagram">
+<svg viewBox="0 0 960 400" role="img" aria-label="Publishing through the transactional outbox, consuming through the idempotent processor, and the retry and dead-letter path.">
+        <defs>
+          <marker id="k-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+          <marker id="k-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+          <marker id="k-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--bad)"/></marker>
+        </defs>
+
+        <!-- Publishing row -->
+        <text x="30" y="26" class="ttl" style="font-size:14px">Publishing: the outbox</text>
+        <text x="190" y="26" class="tiny">Never write to the database and to Kafka separately. One of them could fail and they would disagree.</text>
+
+        <g class="m"><rect class="plain" x="30" y="44" width="170" height="72" rx="10"/></g>
+        <text x="46" y="70" class="ttl" style="font-size:14px">Business logic</text>
+        <text x="46" y="88" class="sub">REST call or event handler</text>
+        <text x="46" y="103" class="sub">decides something happened</text>
+
+        <g class="o"><rect class="card" x="240" y="44" width="250" height="72" rx="10"/></g>
+        <text x="256" y="70" class="ttl" style="font-size:14px">One database transaction</text>
+        <text x="256" y="88" class="sub">saves the business row AND an</text>
+        <text x="256" y="103" class="sub">outbox row (OutboxService). Both or neither.</text>
+
+        <g class="m"><rect class="plain" x="530" y="44" width="200" height="72" rx="10"/></g>
+        <text x="546" y="70" class="ttl" style="font-size:14px">OutboxPublisher</text>
+        <text x="546" y="88" class="sub">polls every 500 ms, FOR UPDATE</text>
+        <text x="546" y="103" class="sub">SKIP LOCKED, keeps traceparent</text>
+
+        <g class="m"><rect class="plain" x="770" y="44" width="160" height="72" rx="10"/></g>
+        <text x="786" y="70" class="ttl" style="font-size:14px">Kafka topic</text>
+        <text x="786" y="88" class="sub">keyed by orderId, so one</text>
+        <text x="786" y="103" class="sub">order stays in order</text>
+
+        <path class="arr m" d="M200 80 H238" marker-end="url(#k-m)"/>
+        <path class="arr m" d="M490 80 H528" marker-end="url(#k-m)"/>
+        <path class="arr m" d="M730 80 H768" marker-end="url(#k-m)"/>
+
+        <!-- Consuming row -->
+        <text x="30" y="166" class="ttl" style="font-size:14px">Consuming: the idempotent consumer</text>
+        <text x="320" y="166" class="tiny">Kafka may deliver the same event twice. Handling it twice must be harmless.</text>
+
+        <g class="m"><rect class="plain" x="30" y="184" width="80" height="72" rx="10"/></g>
+        <text x="70" y="226" text-anchor="middle" class="ttl" style="font-size:14px">Kafka</text>
+
+        <g class="m"><rect class="plain" x="140" y="184" width="140" height="72" rx="10"/></g>
+        <text x="154" y="210" class="ttl" style="font-size:14px">@KafkaListener</text>
+        <text x="154" y="228" class="sub">manual acknowledge</text>
+        <text x="154" y="243" class="sub">(ack after success)</text>
+
+        <g class="m"><rect class="plain" x="310" y="184" width="150" height="72" rx="10"/></g>
+        <text x="324" y="210" class="ttl" style="font-size:14px">EventDispatcher</text>
+        <text x="324" y="228" class="sub">parses the envelope,</text>
+        <text x="324" y="243" class="sub">sets logging context</text>
+
+        <g class="o"><rect class="card" x="490" y="184" width="210" height="72" rx="10"/></g>
+        <text x="504" y="210" class="ttl" style="font-size:14px">IdempotentEventProcessor</text>
+        <text x="504" y="228" class="sub">records the event id and runs</text>
+        <text x="504" y="243" class="sub">the handler in one transaction</text>
+
+        <g class="m"><rect class="plain" x="730" y="184" width="130" height="72" rx="10"/></g>
+        <text x="744" y="210" class="ttl" style="font-size:14px">Handler</text>
+        <text x="744" y="228" class="sub">switch on the</text>
+        <text x="744" y="243" class="sub">payload type</text>
+
+        <g class="m"><rect class="plain" x="880" y="184" width="50" height="72" rx="10"/></g>
+        <text x="905" y="226" text-anchor="middle" class="ttl" style="font-size:14px">ack</text>
+
+        <path class="arr m" d="M110 220 H138" marker-end="url(#k-m)"/>
+        <path class="arr m" d="M280 220 H308" marker-end="url(#k-m)"/>
+        <path class="arr m" d="M460 220 H488" marker-end="url(#k-m)"/>
+        <path class="arr m" d="M700 220 H728" marker-end="url(#k-m)"/>
+        <path class="arr m" d="M860 220 H878" marker-end="url(#k-m)"/>
+
+        <!-- Failure row -->
+        <text x="30" y="306" class="ttl" style="font-size:14px">When the handler throws</text>
+        <path class="dash b" d="M795 256 V282 H220 V316" marker-end="url(#k-b)"/>
+        <text x="520" y="276" class="tiny lbl" style="fill:var(--bad)">technical failure</text>
+
+        <g class="b"><rect class="card" x="130" y="318" width="180" height="56" rx="10"/></g>
+        <text x="146" y="342" class="ttl" style="font-size:14px">Not acknowledged</text>
+        <text x="146" y="360" class="sub">the offset is not committed</text>
+
+        <g class="b"><rect class="card" x="350" y="318" width="200" height="56" rx="10"/></g>
+        <text x="366" y="342" class="ttl" style="font-size:14px">Retry with backoff</text>
+        <text x="366" y="360" class="sub">KafkaErrorHandlingConfig</text>
+
+        <g class="b"><rect class="card" x="590" y="318" width="260" height="56" rx="10"/></g>
+        <text x="606" y="342" class="ttl" style="font-size:14px">&lt;topic&gt;.DLT (dead letter)</text>
+        <text x="606" y="360" class="sub">parked for a human, 1 partition</text>
+
+        <path class="arr b" d="M310 346 H348" marker-end="url(#k-b)"/>
+        <path class="arr b" d="M550 346 H588" marker-end="url(#k-b)"/>
+      </svg>
+</div>
+    <p class="caption">Business failures such as a declined card never reach the red path. They are replies (<code>PaymentFailed</code>) and the handler finishes normally.</p>
+  </section>
+
+  <section>
+    <h3>Orchestration: good at, and costs</h3>
+    <div class="ideas"><div class="idea"><h3>Good at</h3><ul class="plain"><li>The whole flow and its state are readable in one place (<code>OrderSagaOrchestrator</code> and the <code>order_saga</code> row)</li><li>Easy to add branches, timeouts and manual steps</li><li>Participants stay simple: obey a command, send a reply</li><li>Compensation is explicit and its completion is tracked</li></ul></div><div class="idea"><h3>Costs</h3><ul class="plain"><li>The Order Service knows every step and every command, so it changes whenever the flow does</li><li>A central coordinator to keep available</li><li>Commands and replies add message types on top of the events</li><li>Not a workflow engine: no saga timeout or replay tool of its own</li></ul></div></div>
+  </section>
+
+  <section id="part-2">
+    <span class="eyebrow">Part 2 · How other styles would look <span class="pill warn">Not this system</span></span>
+    <h2>The same order, coordinated differently</h2>
+    <p>Everything above is how the repo works. This part is a set of comparisons: the same order with no coordinator (choreography), and over plain REST instead of Kafka. Endpoint, topic and message names in these diagrams are illustrative.</p>
+    <p class="callout"><b>Only orchestration over Kafka exists in this repo.</b> Choreography over Kafka exists in the sibling project. Use this part to understand why the system was built the way it was, not to learn how it works.</p>
+  </section>
+
+  <section>
+    <span class="eyebrow">The map <span class="pill warn">Mostly not this system</span></span>
+    <h2>Two patterns, two transports</h2>
+    <div class="tablewrap">
+      <table class="cmp">
+        <thead><tr><th></th><th>Kafka (asynchronous events)</th><th>REST (synchronous calls)</th></tr></thead>
+        <tbody>
+          <tr><td>Choreography</td>
+            <td><div class="mapcell"><span class="pill good">Natural fit</span><span>Services publish facts and react to each other's events. Nobody holds the whole flow.</span><a href="#choreo-kafka">See the diagrams</a></div></td>
+            <td><div class="mapcell"><span class="pill warn">Awkward</span><span>Each service calls the next one. It works for a short chain, but every service must know its successor.</span><a href="#choreo-rest">See the diagrams</a></div></td></tr>
+          <tr><td>Orchestration</td>
+            <td><div class="mapcell"><span class="pill good">You are here · this repo</span><span>An orchestrator sends commands and waits for replies, keeping the saga state in its own database.</span><a href="#part-1">See Part 1</a></div></td>
+            <td><div class="mapcell"><span class="pill info">Simple</span><span>One service calls the others in order and waits. Easy to follow, tightly coupled.</span><a href="#orch-rest">See the diagrams</a></div></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="choreo-kafka">
+    <span class="eyebrow">Choreography · Kafka <span class="pill warn">Not this system</span></span>
+    <h2>Services react to each other's events</h2>
+    <p>The sibling choreography project solves the same order with no coordinator. A service publishes a fact about what happened, and any other service that cares reacts. The Order Service never tells Inventory to reserve anything: Inventory hears <code>OrderCreated</code> and decides for itself.</p>
+    <h3>Happy path</h3>
+    <div class="diagram">
+<svg viewBox="0 0 960 520" role="img" aria-label="Sequence diagram of a successful order: POST, OrderCreated, InventoryReserved, PaymentSucceeded, OrderConfirmed.">
+        <defs>
+          <marker id="s-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+          <marker id="s-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+          <marker id="s-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--pay)"/></marker>
+          <marker id="s-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+        </defs>
+
+        <!-- lifelines -->
+        <path class="life" d="M100 46 V510"/><path class="life" d="M290 46 V510"/><path class="life" d="M490 46 V510"/><path class="life" d="M690 46 V510"/><path class="life" d="M860 46 V510"/>
+        <g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g>
+        <text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+        <g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g>
+        <text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+        <g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g>
+        <text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+        <g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g>
+        <text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+        <g class="n"><rect class="card" x="795" y="10" width="130" height="36" rx="8"/></g>
+        <text x="860" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Notification</text>
+
+        <!-- step 1 -->
+        <g class="m"><circle class="dot" cx="24" cy="100" r="11"/></g><text x="24" y="104" class="numtxt">1</text>
+        <path class="arr m" d="M100 100 H288" marker-end="url(#s-m)"/>
+        <text x="195" y="92" text-anchor="middle" class="ev lbl">POST /orders</text>
+        <text x="195" y="116" text-anchor="middle" class="tiny lbl">HTTP request</text>
+        <text x="300" y="132" class="note">saves order as PENDING +</text>
+        <text x="300" y="146" class="note">OrderCreated in outbox (1 transaction)</text>
+
+        <!-- step 2 -->
+        <g class="o"><circle class="dot" cx="24" cy="200" r="11"/></g><text x="24" y="204" class="numtxt">2</text>
+        <path class="arr o" d="M290 200 H488" marker-end="url(#s-o)"/>
+        <text x="390" y="190" text-anchor="middle" class="ev lbl" style="fill:var(--order)">OrderCreated</text>
+        <text x="390" y="217" text-anchor="middle" class="tiny lbl">order-events</text>
+        <text x="500" y="234" class="note">reserves the stock,</text>
+        <text x="500" y="248" class="note">writes InventoryReserved</text>
+
+        <!-- step 3 -->
+        <g class="i"><circle class="dot" cx="24" cy="300" r="11"/></g><text x="24" y="304" class="numtxt">3</text>
+        <path class="arr i" d="M490 300 H688" marker-end="url(#s-i)"/>
+        <text x="590" y="290" text-anchor="middle" class="ev lbl" style="fill:var(--inv)">InventoryReserved</text>
+        <text x="590" y="317" text-anchor="middle" class="tiny lbl">inventory-events</text>
+        <text x="700" y="334" class="note">charges the card (mock gateway),</text>
+        <text x="700" y="348" class="note">writes PaymentSucceeded</text>
+
+        <!-- step 4 -->
+        <g class="p"><circle class="dot" cx="24" cy="400" r="11"/></g><text x="24" y="404" class="numtxt">4</text>
+        <path class="arr p" d="M690 400 H292" marker-end="url(#s-p)"/>
+        <text x="590" y="390" text-anchor="middle" class="ev lbl" style="fill:var(--pay)">PaymentSucceeded</text>
+        <text x="590" y="417" text-anchor="middle" class="tiny lbl">payment-events</text>
+        <text x="300" y="434" class="note">marks order CONFIRMED,</text>
+        <text x="300" y="448" class="note">writes OrderConfirmed</text>
+        <text x="500" y="434" class="note">Inventory also hears it:</text>
+        <text x="500" y="448" class="note">the reservation becomes permanent</text>
+
+        <!-- step 5 -->
+        <g class="o"><circle class="dot" cx="24" cy="480" r="11"/></g><text x="24" y="484" class="numtxt">5</text>
+        <path class="arr o" d="M290 480 H858" marker-end="url(#s-o)"/>
+        <text x="575" y="472" text-anchor="middle" class="ev lbl" style="fill:var(--order)">OrderConfirmed</text>
+        <text x="575" y="497" text-anchor="middle" class="tiny lbl">order-events</text>
+      </svg>
+</div>
+    <p class="caption">Each arrow is an event on a Kafka topic. Nobody is in charge, so the flow is only visible by following the events from service to service.</p>
+    <h3>Card declined</h3>
+    <div class="diagram">
+<svg viewBox="0 0 960 480" role="img" aria-label="Choreography over Kafka, card declined: PaymentFailed leads to OrderCancelled, which Inventory and Notification react to.">
+<defs>
+<marker id="kb-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--bad)"/></marker>
+<marker id="kb-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+<marker id="kb-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+<marker id="kb-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+</defs>
+<path class="life" d="M100 46 V470"/>
+<path class="life" d="M290 46 V470"/>
+<path class="life" d="M490 46 V470"/>
+<path class="life" d="M690 46 V470"/>
+<path class="life" d="M860 46 V470"/>
+<g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g><text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+<g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g><text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+<g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g><text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+<g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g><text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+<g class="n"><rect class="card" x="795" y="10" width="130" height="36" rx="8"/></g><text x="860" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Notification</text>
+<path class="arr m" d="M106 90 H284" marker-end="url(#kb-m)"/>
+<text x="195" y="82" text-anchor="middle" class="ev lbl" style="fill:var(--muted)">POST /orders</text>
+<text x="195" y="105" text-anchor="middle" class="tiny lbl">HTTP request</text>
+<path class="arr o" d="M296 160 H484" marker-end="url(#kb-o)"/>
+<text x="390" y="152" text-anchor="middle" class="ev lbl" style="fill:var(--order)">OrderCreated</text>
+<text x="390" y="175" text-anchor="middle" class="tiny lbl">order-events</text>
+<path class="arr i" d="M496 230 H684" marker-end="url(#kb-i)"/>
+<text x="590" y="222" text-anchor="middle" class="ev lbl" style="fill:var(--inv)">InventoryReserved</text>
+<text x="590" y="245" text-anchor="middle" class="tiny lbl">inventory-events</text>
+<path class="arr b" d="M684 300 H296" marker-end="url(#kb-b)"/>
+<text x="490" y="292" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">PaymentFailed</text>
+<text x="490" y="315" text-anchor="middle" class="tiny lbl">payment-events</text>
+<path class="arr b" d="M296 370 H484" marker-end="url(#kb-b)"/>
+<text x="390" y="362" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">OrderCancelled</text>
+<text x="390" y="385" text-anchor="middle" class="tiny lbl">order-events</text>
+<path class="arr b" d="M296 440 H854" marker-end="url(#kb-b)"/>
+<text x="575" y="432" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">OrderCancelled</text>
+<text x="575" y="455" text-anchor="middle" class="tiny lbl">order-events</text>
+<text x="300" y="112" class="note">saves order as PENDING</text>
+<text x="700" y="252" class="note">card declined,</text>
+<text x="700" y="266" class="note">writes PaymentFailed</text>
+<text x="300" y="322" class="note">marks order CANCELLED,</text>
+<text x="300" y="336" class="note">writes OrderCancelled</text>
+<text x="500" y="392" class="note">releases the stock,</text>
+<text x="500" y="406" class="note">writes InventoryReleased</text>
+<text x="600" y="462" class="note">tells the customer</text>
+</svg>
+</div>
+    <p class="caption">Nobody told Inventory to undo anything. It saw <code>OrderCancelled</code> and released the stock on its own.</p>
+    <div class="ideas"><div class="idea"><h3>Good at</h3><ul class="plain"><li>Services stay independent: adding a consumer needs no change to the producer</li><li>Survives a service being down, because events wait in Kafka</li><li>Little coupling beyond the event contract</li></ul></div><div class="idea"><h3>Costs</h3><ul class="plain"><li>The flow is hard to see in one place</li><li>Needs the outbox, idempotent consumers and retries</li><li>Eventual consistency: the final status arrives later</li></ul></div></div>
+  </section>
+
+  <section id="choreo-rest">
+    <span class="eyebrow">Choreography · REST <span class="pill warn">Hypothetical</span></span>
+    <h2>Each service calls the next one</h2>
+    <p>Without a broker, "reacting" means being called. The only way to make the next step happen is for each service to call its successor: Order calls Inventory, Inventory calls Payment, Payment calls Order back to confirm, and Order calls Notification. Nobody is in charge, but everybody has to know who comes next.</p>
+    <h3>Happy path</h3>
+    <div class="diagram">
+<svg viewBox="0 0 960 520" role="img" aria-label="Choreography over REST, happy path: Order calls Inventory, which calls Payment, which calls Order back, which calls Notification; responses unwind in reverse.">
+<defs>
+<marker id="rc-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+<marker id="rc-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+<marker id="rc-n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--notif)"/></marker>
+<marker id="rc-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+<marker id="rc-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--pay)"/></marker>
+</defs>
+<path class="life" d="M100 46 V510"/>
+<path class="life" d="M290 46 V510"/>
+<path class="life" d="M490 46 V510"/>
+<path class="life" d="M690 46 V510"/>
+<path class="life" d="M860 46 V510"/>
+<g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g><text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+<g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g><text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+<g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g><text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+<g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g><text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+<g class="n"><rect class="card" x="795" y="10" width="130" height="36" rx="8"/></g><text x="860" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Notification</text>
+<g class="m"><rect class="card" x="95" y="90" width="10" height="380" rx="3"/></g>
+<g class="o"><rect class="card" x="285" y="90" width="10" height="380" rx="3"/></g>
+<g class="o"><rect class="card" x="293" y="240" width="10" height="125" rx="3"/></g>
+<g class="i"><rect class="card" x="485" y="140" width="10" height="295" rx="3"/></g>
+<g class="p"><rect class="card" x="685" y="190" width="10" height="210" rx="3"/></g>
+<g class="n"><rect class="card" x="855" y="290" width="10" height="40" rx="3"/></g>
+<path class="arr m" d="M106 90 H284" marker-end="url(#rc-m)"/>
+<text x="195" y="82" text-anchor="middle" class="ev lbl" style="fill:var(--muted)">POST /orders</text>
+<path class="arr o" d="M296 140 H484" marker-end="url(#rc-o)"/>
+<text x="390" y="132" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /reservations</text>
+<path class="arr i" d="M496 190 H684" marker-end="url(#rc-i)"/>
+<text x="590" y="182" text-anchor="middle" class="ev lbl" style="fill:var(--inv)">POST /payments</text>
+<path class="arr p" d="M684 240 H296" marker-end="url(#rc-p)"/>
+<text x="490" y="232" text-anchor="middle" class="ev lbl" style="fill:var(--pay)">POST /orders/{id}/confirm</text>
+<path class="arr o" d="M296 290 H854" marker-end="url(#rc-o)"/>
+<text x="575" y="282" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /notifications</text>
+<path class="dash n" d="M854 330 H296" marker-end="url(#rc-n)"/>
+<text x="575" y="322" text-anchor="middle" class="tiny lbl">202 accepted</text>
+<path class="dash o" d="M296 365 H684" marker-end="url(#rc-o)"/>
+<text x="490" y="357" text-anchor="middle" class="tiny lbl">200 confirmed</text>
+<path class="dash p" d="M684 400 H496" marker-end="url(#rc-p)"/>
+<text x="590" y="392" text-anchor="middle" class="tiny lbl">200 paid</text>
+<path class="dash i" d="M484 435 H296" marker-end="url(#rc-i)"/>
+<text x="390" y="427" text-anchor="middle" class="tiny lbl">201 reserved</text>
+<path class="dash o" d="M284 470 H106" marker-end="url(#rc-o)"/>
+<text x="195" y="462" text-anchor="middle" class="tiny lbl">201 confirmed</text>
+<text x="112" y="200" class="note">Each service must know</text>
+<text x="112" y="214" class="note">who comes next:</text>
+<text x="112" y="228" class="note">Inventory knows Payment,</text>
+<text x="112" y="242" class="note">Payment knows how to</text>
+<text x="112" y="256" class="note">call Order back.</text>
+<text x="705" y="118" class="note">A deep call chain: one slow</text>
+<text x="705" y="132" class="note">or failed service blocks all</text>
+<text x="705" y="146" class="note">the callers above it.</text>
+</svg>
+</div>
+    <p class="caption">Solid arrows are requests and dashed arrows are responses. The tall bars show who is busy or blocked. Every caller stays blocked until the call below it returns.</p>
+    <h3>Card declined</h3>
+    <div class="diagram">
+<svg viewBox="0 0 960 470" role="img" aria-label="Choreography over REST, card declined: the failure travels back up the call chain and each caller undoes its own work.">
+<defs>
+<marker id="rd-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--bad)"/></marker>
+<marker id="rd-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+<marker id="rd-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+<marker id="rd-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+</defs>
+<path class="life" d="M100 46 V460"/>
+<path class="life" d="M290 46 V460"/>
+<path class="life" d="M490 46 V460"/>
+<path class="life" d="M690 46 V460"/>
+<g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g><text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+<g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g><text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+<g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g><text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+<g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g><text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+<g class="m"><rect class="card" x="95" y="90" width="10" height="270" rx="3"/></g>
+<g class="o"><rect class="card" x="285" y="90" width="10" height="270" rx="3"/></g>
+<g class="i"><rect class="card" x="485" y="140" width="10" height="160" rx="3"/></g>
+<g class="p"><rect class="card" x="685" y="190" width="10" height="50" rx="3"/></g>
+<path class="arr m" d="M106 90 H284" marker-end="url(#rd-m)"/>
+<text x="195" y="82" text-anchor="middle" class="ev lbl" style="fill:var(--muted)">POST /orders</text>
+<path class="arr o" d="M296 140 H484" marker-end="url(#rd-o)"/>
+<text x="390" y="132" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /reservations</text>
+<path class="arr i" d="M496 190 H684" marker-end="url(#rd-i)"/>
+<text x="590" y="182" text-anchor="middle" class="ev lbl" style="fill:var(--inv)">POST /payments</text>
+<path class="dash b" d="M684 240 H496" marker-end="url(#rd-b)"/>
+<text x="590" y="232" text-anchor="middle" class="tiny lbl" style="fill:var(--bad)">402 declined</text>
+<path class="dash b" d="M484 300 H296" marker-end="url(#rd-b)"/>
+<text x="390" y="292" text-anchor="middle" class="tiny lbl" style="fill:var(--bad)">402 payment declined</text>
+<path class="dash b" d="M284 360 H106" marker-end="url(#rd-b)"/>
+<text x="195" y="352" text-anchor="middle" class="tiny lbl" style="fill:var(--bad)">402 payment declined</text>
+<text x="112" y="180" class="note">Undo is local: Inventory</text>
+<text x="112" y="194" class="note">frees its own stock because</text>
+<text x="112" y="208" class="note">it made the failed call.</text>
+<text x="505" y="262" class="note">releases its own reservation</text>
+<text x="505" y="400" class="note bad">A timeout instead of a 402? Inventory cannot tell</text>
+<text x="505" y="414" class="note bad">whether the card was charged, and a retry</text>
+<text x="505" y="428" class="note bad">may charge it twice.</text>
+</svg>
+</div>
+    <p class="caption">A decline unwinds neatly because each caller undoes its own work on the way back. A timeout is the hard case: the caller cannot tell whether the work happened.</p>
+    <p class="callout"><b>The webhook variant.</b> Each call can return <code>202 Accepted</code> straight away, and the next service calls a callback URL when it finishes. That removes the long open request. In exchange, every sender must now store callback URLs, retry failed deliveries and handle duplicates, which slowly re-invents a message broker.</p>
+    <div class="ideas"><div class="idea"><h3>Good at</h3><ul class="plain"><li>No extra infrastructure beyond HTTP</li><li>Failures unwind naturally up the call chain</li><li>Easy to run and debug locally</li></ul></div><div class="idea"><h3>Costs</h3><ul class="plain"><li>Every service must know its successor, which is hidden coupling</li><li>Long chains multiply latency and failure risk</li><li>One slow service blocks every caller above it</li></ul></div></div>
+  </section>
+
+  <section id="orch-rest">
+    <span class="eyebrow">Orchestration · REST <span class="pill warn">Hypothetical</span></span>
+    <h2>One service calls the others in order</h2>
+    <p>The Order Service becomes the boss: it calls Inventory, then Payment, then Notification over HTTP, one after another, and the client waits for the whole chain.</p>
+    <h3>Happy path</h3>
+    <div class="diagram">
+<svg viewBox="0 0 960 490" role="img" aria-label="Synchronous sequence: the client calls Order, which calls Inventory, Payment and Notification in turn and then answers the client.">
+        <defs>
+          <marker id="y-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+          <marker id="y-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+          <marker id="y-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--pay)"/></marker>
+          <marker id="y-n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--notif)"/></marker>
+          <marker id="y-m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--muted)"/></marker>
+        </defs>
+
+        <path class="life" d="M100 46 V480"/><path class="life" d="M290 46 V480"/><path class="life" d="M490 46 V480"/><path class="life" d="M690 46 V480"/><path class="life" d="M860 46 V480"/>
+        <g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g>
+        <text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+        <g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g>
+        <text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+        <g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g>
+        <text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+        <g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g>
+        <text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+        <g class="n"><rect class="card" x="795" y="10" width="130" height="36" rx="8"/></g>
+        <text x="860" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Notification</text>
+
+        <!-- activation bars: who is busy or blocked -->
+        <g class="m"><rect class="card" x="95" y="90" width="10" height="360" rx="3"/></g>
+        <g class="o"><rect class="card" x="285" y="90" width="10" height="360" rx="3"/></g>
+        <g class="i"><rect class="card" x="485" y="150" width="10" height="40" rx="3"/></g>
+        <g class="p"><rect class="card" x="685" y="250" width="10" height="40" rx="3"/></g>
+        <g class="n"><rect class="card" x="855" y="350" width="10" height="40" rx="3"/></g>
+
+        <path class="arr o" d="M106 90 H283" marker-end="url(#y-o)"/>
+        <text x="195" y="82" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /orders</text>
+
+        <path class="arr o" d="M296 150 H483" marker-end="url(#y-o)"/>
+        <text x="390" y="142" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /reservations</text>
+        <path class="dash i" d="M484 190 H297" marker-end="url(#y-i)"/>
+        <text x="390" y="182" text-anchor="middle" class="tiny lbl">201 reserved</text>
+
+        <path class="arr o" d="M296 250 H683" marker-end="url(#y-o)"/>
+        <text x="490" y="242" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /payments</text>
+        <path class="dash p" d="M684 290 H297" marker-end="url(#y-p)"/>
+        <text x="490" y="282" text-anchor="middle" class="tiny lbl">200 paid</text>
+
+        <path class="arr o" d="M296 350 H853" marker-end="url(#y-o)"/>
+        <text x="575" y="342" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /notifications</text>
+        <path class="dash n" d="M854 390 H297" marker-end="url(#y-n)"/>
+        <text x="575" y="382" text-anchor="middle" class="tiny lbl">202 accepted</text>
+
+        <path class="dash o" d="M284 450 H106" marker-end="url(#y-o)"/>
+        <text x="195" y="442" text-anchor="middle" class="ev lbl" style="fill:var(--order)">201 confirmed</text>
+
+        <text x="115" y="250" class="note">The HTTP request stays open</text>
+        <text x="115" y="264" class="note">until every step has finished,</text>
+        <text x="115" y="278" class="note">so latency = sum of all calls.</text>
+        <text x="300" y="412" class="note">If Notification is down, the whole request</text>
+        <text x="300" y="426" class="note">fails, unless the error is ignored.</text>
+      </svg>
+</div>
+    <p class="caption">Solid arrows are requests, dashed arrows are responses. The Client and Order bars stay open the whole time, so latency is the sum of all the calls.</p>
+    <h3>Card declined</h3>
+    <p>The stock is already reserved, so the Order Service must undo it by calling Inventory again. In the Kafka versions that is a reaction or a command. Here it is code the caller has to remember to write.</p>
+    <div class="diagram">
+<svg viewBox="0 0 960 510" role="img" aria-label="Synchronous failure: payment is declined, so Order calls Inventory to release the reservation before answering the client.">
+        <defs>
+          <marker id="z-o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--order)"/></marker>
+          <marker id="z-i" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--inv)"/></marker>
+          <marker id="z-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" style="fill:var(--bad)"/></marker>
+        </defs>
+
+        <path class="life" d="M100 46 V500"/><path class="life" d="M290 46 V500"/><path class="life" d="M490 46 V500"/><path class="life" d="M690 46 V500"/>
+        <g class="m"><rect class="plain" x="45" y="10" width="110" height="36" rx="8"/></g>
+        <text x="100" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Client</text>
+        <g class="o"><rect class="card" x="225" y="10" width="130" height="36" rx="8"/></g>
+        <text x="290" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Order</text>
+        <g class="i"><rect class="card" x="425" y="10" width="130" height="36" rx="8"/></g>
+        <text x="490" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Inventory</text>
+        <g class="p"><rect class="card" x="625" y="10" width="130" height="36" rx="8"/></g>
+        <text x="690" y="33" text-anchor="middle" class="ttl" style="font-size:14px">Payment</text>
+
+        <g class="m"><rect class="card" x="95" y="90" width="10" height="360" rx="3"/></g>
+        <g class="o"><rect class="card" x="285" y="90" width="10" height="360" rx="3"/></g>
+        <g class="i"><rect class="card" x="485" y="150" width="10" height="40" rx="3"/></g>
+        <g class="p"><rect class="card" x="685" y="250" width="10" height="40" rx="3"/></g>
+        <g class="i"><rect class="card" x="485" y="350" width="10" height="40" rx="3"/></g>
+
+        <path class="arr o" d="M106 90 H283" marker-end="url(#z-o)"/>
+        <text x="195" y="82" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /orders</text>
+
+        <path class="arr o" d="M296 150 H483" marker-end="url(#z-o)"/>
+        <text x="390" y="142" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /reservations</text>
+        <path class="dash i" d="M484 190 H297" marker-end="url(#z-i)"/>
+        <text x="390" y="182" text-anchor="middle" class="tiny lbl">201 reserved</text>
+
+        <path class="arr o" d="M296 250 H683" marker-end="url(#z-o)"/>
+        <text x="490" y="242" text-anchor="middle" class="ev lbl" style="fill:var(--order)">POST /payments</text>
+        <path class="dash b" d="M684 290 H297" marker-end="url(#z-b)"/>
+        <text x="490" y="282" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">402 declined</text>
+
+        <path class="arr b" d="M296 350 H483" marker-end="url(#z-b)"/>
+        <text x="390" y="342" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">DELETE /reservations/{id}</text>
+        <path class="dash i" d="M484 390 H297" marker-end="url(#z-i)"/>
+        <text x="390" y="382" text-anchor="middle" class="tiny lbl">204 released</text>
+
+        <path class="dash b" d="M284 450 H106" marker-end="url(#z-b)"/>
+        <text x="195" y="442" text-anchor="middle" class="ev lbl" style="fill:var(--bad)">402 payment declined</text>
+
+        <text x="115" y="250" class="note">The client only hears back</text>
+        <text x="115" y="264" class="note">after the undo has finished.</text>
+        <text x="505" y="422" class="note bad">Compensation is now the Order Service's job.</text>
+        <text x="505" y="436" class="note bad">If it crashes before this call, or the call fails,</text>
+        <text x="505" y="450" class="note bad">the stock stays reserved and nothing retries it.</text>
+      </svg>
+</div>
+    <p class="caption">If Payment times out instead of answering, the Order Service cannot tell whether the card was charged. Handling that safely needs retries with idempotency keys.</p>
+    <div class="ideas"><div class="idea"><h3>Good at</h3><ul class="plain"><li>The simplest to write and to follow</li><li>One request, one stack trace</li><li>The client gets a final answer in one call</li></ul></div><div class="idea"><h3>Costs</h3><ul class="plain"><li>Tight coupling: Order must know every service and all must be up</li><li>Latency is the sum of every call</li><li>Hand-written rollbacks that can fail too</li></ul></div></div>
+  </section>
+
+  <section id="guide">
+    <span class="eyebrow">Decision guide</span>
+    <h2>Choosing between them</h2>
+    <div class="tablewrap">
+      <table class="cmp wide">
+        <thead><tr><th>Question</th><th>Choreography · Kafka</th><th>Choreography · REST</th><th>Orchestration · Kafka</th><th>Orchestration · REST</th></tr></thead>
+        <tbody>
+          <tr><td>Who decides the next step?</td><td>Each service, from events</td><td>Each service, by calling its successor</td><td>The orchestrator</td><td>The orchestrator</td></tr>
+          <tr><td>Where does the flow live?</td><td>Spread across all services</td><td>Spread along the call chain</td><td>One place: the saga state machine</td><td>One place: one method</td></tr>
+          <tr><td>Coupling</td><td>Low: only the event contract is shared</td><td>High: each service knows the next URL</td><td>Medium: the orchestrator knows every command, participants know only their own</td><td>High: Order knows every URL and all must be up</td></tr>
+          <tr><td>What the client gets</td><td>Accepted now, final status later</td><td>The final answer after the whole chain</td><td>Accepted now, final status later</td><td>The final answer after the whole chain</td></tr>
+          <tr><td>A service is down</td><td>Events wait, and the service catches up</td><td>The request fails or hangs</td><td>Commands wait, and the saga resumes</td><td>The request fails or hangs</td></tr>
+          <tr><td>Undo on failure</td><td>Compensating events from whoever holds something</td><td>Each caller undoes its own work on the way back</td><td>The orchestrator sends compensation commands</td><td>The orchestrator makes explicit undo calls</td></tr>
+          <tr><td>Seeing an order's state</td><td>Reconstruct it from several services' logs</td><td>Reconstruct it from nested traces</td><td>Read the saga row</td><td>Follow one request</td></tr>
+          <tr><td>Best for</td><td>Few steps and independent teams</td><td>Rarely the best choice</td><td>Long flows with branches and timeouts</td><td>Small, co-deployed systems</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3>When I would pick which</h3>
+    <ul class="plain">
+      <li><b>A short, stable flow of three or four steps, or learning event-driven design:</b> choreography over Kafka, as in the sibling choreography project.</li>
+      <li><b>A flow that keeps growing, with branches, timeouts or manual approvals:</b> orchestration over Kafka, either a hand-written state machine (this repo) or a workflow engine such as Temporal or Camunda.</li>
+      <li><b>Everything deployed together, low volume, simplicity first:</b> orchestration over REST.</li>
+      <li><b>Choreography over REST:</b> rarely the best option. If you find yourself building it, consider an orchestrator or a broker instead.</li>
+    </ul>
+    <p class="callout"><b>Hybrids are normal.</b> Real order systems often run the core saga in an orchestrator and still publish events so that other services, such as notifications and analytics, can subscribe without the orchestrator knowing about them.</p>
+  </section>
+
+  <section id="modules">
+    <span class="eyebrow">Where to look in the repo</span>
+    <h2>Seven standalone Maven modules</h2>
+    <p>There is no parent pom. Each module builds on its own, and the shared libraries must be installed first.</p>
+    <div class="mods">
+      <div class="mod"><span class="mono">events-contract</span><span>The wire format. <code>EventType</code> maps each command and event to its topic and payload class.</span></div>
+      <div class="mod"><span class="mono">messaging-support</span><span>Outbox, publisher, idempotent processor, dispatcher, retry and DLT config.</span></div>
+      <div class="mod"><span class="mono">testing-support</span><span>Testcontainers (Postgres, Kafka) and a small Kafka test client.</span></div>
+      <div class="mod"><span class="mono">order-service</span><span><code>OrderSagaOrchestrator</code> owns the flow and the <code>order_saga</code> state.</span></div>
+      <div class="mod"><span class="mono">inventory-service</span><span>Participant: <code>ReservationService</code> reserves, commits and releases stock on command.</span></div>
+      <div class="mod"><span class="mono">payment-service</span><span>Participant: charges through a mock gateway and refunds on command.</span></div>
+      <div class="mod"><span class="mono">notification-service</span><span>Subscriber: reads the order announcements and logs customer messages.</span></div>
+    </div>
+  </section>
+
+  <section>
+    <span class="eyebrow">See it run</span>
+    <h2>Try it yourself</h2>
+    <pre>docker compose up -d --build   # Kafka, Postgres, Jaeger and the four services
+scripts/demo.sh                # runs every scenario above and checks the results</pre>
+    <p class="caption">While it runs, open Kafka UI at localhost:8090 to watch events land on the topics, and Jaeger at localhost:16686 to follow one order across all four services.</p>
+  </section>
+</main>
+</body>
+</html>
